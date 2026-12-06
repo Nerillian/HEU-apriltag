@@ -10,7 +10,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
-find_package(libopencv-dev REQUIRED)
+find_package(OpenCV REQUIRED)
 
 add_executable(charuco_pose_node src/charuco_pose_node.cpp)
 target_include_directories(charuco_pose_node PUBLIC
@@ -22,9 +22,14 @@ ament_target_dependencies(
   "rclcpp"
   "sensor_msgs"
   "cv_bridge"
-  "libopencv-dev"
 )
+target_include_directories(charuco_pose_node PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(charuco_pose_node ${OpenCV_LIBS})
 
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../../config/board.yaml
+  DESTINATION share/${PROJECT_NAME}/config)
+install(DIRECTORY launch
+  DESTINATION share/${PROJECT_NAME})
 install(TARGETS charuco_pose_node
   DESTINATION lib/${PROJECT_NAME})
 
