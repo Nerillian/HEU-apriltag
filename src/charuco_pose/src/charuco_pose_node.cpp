@@ -1,4 +1,5 @@
-// ChArUco 板识别节点（第一步：只做标记检测与调试图发布）。
+// ChArUco 板识别与位姿解算节点。
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <filesystem>
@@ -10,11 +11,14 @@
 
 #include <opencv2/aruco.hpp>
 #include <opencv2/aruco/charuco.hpp>
+#include <opencv2/calib3d.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <cv_bridge/cv_bridge.h>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
 
 namespace charuco_pose
@@ -43,6 +47,52 @@ int dictionary_from_name(const std::string & name)
   return it->second;
 }
 
+// 旋转向量 -> 四元数（不引入 tf2，避免多一个依赖）。
+geometry_msgs::msg::Quaternion quaternion_from_rvec(const cv::Mat & rvec)
+{
+  cv::Mat R;
+  cv::Rodrigues(rvec, R);
+  const double m00 = R.at<double>(0, 0), m01 = R.at<double>(0, 1), m02 = R.at<double>(0, 2);
+  const double m10 = R.at<double>(1, 0), m11 = R.at<double>(1, 1), m12 = R.at<double>(1, 2);
+  const double m20 = R.at<double>(2, 0), m21 = R.at<double>(2, 1), m22 = R.at<double>(2, 2);
+
+  double w = 0.0, x = 0.0, y = 0.0, z = 0.0;
+  const double trace = m00 + m11 + m22;
+  if (trace > 0.0) {
+    const double s = std::sqrt(trace + 1.0) * 2.0;
+    w = 0.25 * s;
+    x = (m21 - m12) / s;
+    y = (m02 - m20) / s;
+    z = (m10 - m01) / s;
+  } else if (m00 > m11 && m00 > m22) {
+    const double s = std::sqrt(1.0 + m00 - m11 - m22) * 2.0;
+    w = (m21 - m12) / s;
+    x = 0.25 * s;
+    y = (m01 + m10) / s;
+    z = (m02 + m20) / s;
+  } else if (m11 > m22) {
+    const double s = std::sqrt(1.0 + m11 - m00 - m22) * 2.0;
+    w = (m02 - m20) / s;
+    x = (m01 + m10) / s;
+    y = 0.25 * s;
+    z = (m12 + m21) / s;
+  } else {
+    const double s = std::sqrt(1.0 + m22 - m00 - m11) * 2.0;
+    w = (m10 - m01) / s;
+    x = (m02 + m20) / s;
+    y = (m12 + m21) / s;
+    z = 0.25 * s;
+  }
+
+  const double norm = std::sqrt(w * w + x * x + y * y + z * z);
+  geometry_msgs::msg::Quaternion q;
+  q.w = w / norm;
+  q.x = x / norm;
+  q.y = y / norm;
+  q.z = z / norm;
+  return q;
+}
+
 }  // namespace
 
 class CharucoPoseNode : public rclcpp::Node
@@ -64,11 +114,19 @@ public:
         dump_every_n_, dump_dir_.c_str());
     }
 
+    info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
+      "/camera/front/camera_info", rclcpp::SensorDataQoS(),
+      [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {on_info(msg);});
     image_sub_ = create_subscription<sensor_msgs::msg::Image>(
       "/camera/front/capture", rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::Image::ConstSharedPtr msg) {on_image(msg);});
+
     debug_pub_ = create_publisher<sensor_msgs::msg::Image>(
       "/recognition/debug_image", rclcpp::SensorDataQoS());
+    // 位姿是低频状态量，用默认的 reliable QoS：
+    // best_effort 的发布端和默认(reliable)的订阅端不兼容，ros2 topic echo 会一条都收不到。
+    pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(
+      "/recognition/board_pose", rclcpp::QoS(10));
 
     RCLCPP_INFO(
       get_logger(), "板子: %s, %d x %d 方格, 格长 %.3f m, 码长 %.3f m",
@@ -100,8 +158,6 @@ private:
     }
 
     dictionary_ = cv::aruco::getPredefinedDictionary(dictionary_from_name(dictionary_name_));
-    // CharucoBoard 内部会按 6x6 棋盘格 + 每格一个码 的规则生成 3D 角点和码的排布，
-    // marker_ids 留空时使用 OpenCV 的默认连续 ID（0..17）。
     // OpenCV 4.5.4 的 charuco.hpp 只提供 (int, int, float, float, Ptr) 这个 5 参数重载，
     // 没有 (cv::Size, ...) 版本，所以前两个参数直接传方格数。
     board_ = cv::aruco::CharucoBoard::create(
@@ -110,6 +166,36 @@ private:
       static_cast<float>(marker_length_),
       dictionary_);
     detector_params_ = cv::aruco::DetectorParameters::create();
+
+    // chessboardCorners 的原点在左上角第一个内角点，而作业要求位姿以板中心为原点。
+    // 内角点网格在板内对称内缩，所以它的几何中心就是板中心。
+    const auto & corners = board_->chessboardCorners;
+    board_center_ = cv::Point3f(
+      (corners.front().x + corners.back().x) * 0.5f,
+      (corners.front().y + corners.back().y) * 0.5f, 0.0f);
+  }
+
+  void on_info(const sensor_msgs::msg::CameraInfo::ConstSharedPtr & msg)
+  {
+    if (msg->k[0] <= 0.0 || msg->k[4] <= 0.0) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000, "camera_info 里的 K 无效, 忽略");
+      return;
+    }
+    camera_matrix_ = (cv::Mat_<double>(3, 3) <<
+      msg->k[0], msg->k[1], msg->k[2],
+      msg->k[3], msg->k[4], msg->k[5],
+      msg->k[6], msg->k[7], msg->k[8]);
+    dist_coeffs_ = cv::Mat(1, static_cast<int>(msg->d.size()), CV_64F);
+    for (size_t i = 0; i < msg->d.size(); ++i) {
+      dist_coeffs_.at<double>(0, static_cast<int>(i)) = msg->d[i];
+    }
+    if (!has_camera_info_) {
+      has_camera_info_ = true;
+      RCLCPP_INFO(
+        get_logger(), "收到相机内参: fx=%.2f fy=%.2f cx=%.2f cy=%.2f",
+        msg->k[0], msg->k[4], msg->k[2], msg->k[5]);
+    }
   }
 
   void on_image(const sensor_msgs::msg::Image::ConstSharedPtr & msg)
@@ -133,11 +219,22 @@ private:
       cv::aruco::drawDetectedMarkers(debug, marker_corners, marker_ids);
     }
 
-    char text[64];
+    const bool pose_ok = estimate_pose(msg, image, marker_corners, marker_ids, debug);
+
+    char text[128];
     std::snprintf(text, sizeof(text), "tags: %zu", marker_ids.size());
     cv::putText(
       debug, text, cv::Point(20, 50), cv::FONT_HERSHEY_SIMPLEX,
       1.2, cv::Scalar(0, 255, 255), 3, cv::LINE_AA);
+
+    if (pose_ok) {
+      std::snprintf(
+        text, sizeof(text), "X=%.3f Y=%.3f Z=%.3f m",
+        last_tvec_.at<double>(0), last_tvec_.at<double>(1), last_tvec_.at<double>(2));
+      cv::putText(
+        debug, text, cv::Point(20, 100), cv::FONT_HERSHEY_SIMPLEX,
+        1.0, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+    }
 
     if (dump_every_n_ > 0 &&
       (++frame_count_ % static_cast<std::size_t>(dump_every_n_)) == 0)
@@ -152,6 +249,67 @@ private:
     debug_pub_->publish(*out);
   }
 
+  // 插值棋盘角点 -> solvePnP -> 发布位姿；返回本帧是否解算成功。
+  bool estimate_pose(
+    const sensor_msgs::msg::Image::ConstSharedPtr & msg,
+    const cv::Mat & image,
+    const std::vector<std::vector<cv::Point2f>> & marker_corners,
+    const std::vector<int> & marker_ids,
+    cv::Mat & debug)
+  {
+    if (!has_camera_info_) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000, "还没收到 camera_info, 跳过位姿解算");
+      return false;
+    }
+    if (marker_ids.size() < 4) {
+      return false;
+    }
+
+    cv::Mat charuco_corners;
+    cv::Mat charuco_ids;
+    const int corner_count = cv::aruco::interpolateCornersCharuco(
+      marker_corners, marker_ids, image, board_, charuco_corners, charuco_ids,
+      camera_matrix_, dist_coeffs_);
+
+    if (corner_count < 6) {
+      return false;
+    }
+
+    // 用检测到的角点 id 取出对应的 3D 点，并平移到板中心坐标系。
+    std::vector<cv::Point3f> object_points;
+    object_points.reserve(static_cast<size_t>(corner_count));
+    for (int i = 0; i < corner_count; ++i) {
+      const int id = charuco_ids.at<int>(i);
+      object_points.push_back(board_->chessboardCorners[id] - board_center_);
+    }
+
+    cv::Mat rvec;
+    cv::Mat tvec;
+    if (!cv::solvePnP(
+        object_points, charuco_corners, camera_matrix_, dist_coeffs_, rvec, tvec, false,
+        cv::SOLVEPNP_ITERATIVE))
+    {
+      return false;
+    }
+
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header = msg->header;
+    pose.pose.position.x = tvec.at<double>(0);
+    pose.pose.position.y = tvec.at<double>(1);
+    pose.pose.position.z = tvec.at<double>(2);
+    pose.pose.orientation = quaternion_from_rvec(rvec);
+    pose_pub_->publish(pose);
+
+    last_tvec_ = tvec.clone();
+    last_rvec_ = rvec.clone();
+
+    cv::aruco::drawDetectedCornersCharuco(
+      debug, charuco_corners, charuco_ids, cv::Scalar(255, 0, 0));
+    cv::aruco::drawAxis(debug, camera_matrix_, dist_coeffs_, rvec, tvec, 0.2f);
+    return true;
+  }
+
   std::string dictionary_name_;
   int squares_x_{6};
   int squares_y_{6};
@@ -160,11 +318,19 @@ private:
   cv::Ptr<cv::aruco::Dictionary> dictionary_;
   cv::Ptr<cv::aruco::CharucoBoard> board_;
   cv::Ptr<cv::aruco::DetectorParameters> detector_params_;
+  cv::Point3f board_center_{0.0f, 0.0f, 0.0f};
+  cv::Mat camera_matrix_;
+  cv::Mat dist_coeffs_;
+  bool has_camera_info_{false};
+  cv::Mat last_rvec_;
+  cv::Mat last_tvec_;
   std::string dump_dir_{"/tmp/charuco_debug"};
   int dump_every_n_{0};
   std::size_t frame_count_{0};
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr debug_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub_;
 };
 
 }  // namespace charuco_pose
