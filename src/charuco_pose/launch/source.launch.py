@@ -1,8 +1,3 @@
-"""识别节点启动文件：video 模式回放视频，live 模式直接订阅车端相机话题。
-
-两种模式共用同一份识别代码，只有图像来源不同。
-"""
-
 import os
 
 from ament_index_python.packages import get_package_share_directory
@@ -25,7 +20,6 @@ def launch_setup(context):
     input_timeout = float(LaunchConfiguration('input_timeout').perform(context))
     board_config_arg = LaunchConfiguration('board_config').perform(context)
 
-    # 默认用安装到 share/ 里的那份板子参数，避免依赖启动时的当前目录
     board_config = board_config_arg or os.path.join(
         get_package_share_directory('charuco_pose'), 'config', 'board.yaml')
 
@@ -59,10 +53,8 @@ def launch_setup(context):
                 }.items(),
             )
         )
-    # source == 'live' 时不启动回放，直接订阅车端相机发布的同名话题
 
     return actions
-
 
 def generate_launch_description():
     return LaunchDescription([

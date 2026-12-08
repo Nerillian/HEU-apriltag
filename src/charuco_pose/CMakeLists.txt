@@ -32,7 +32,6 @@ target_link_libraries(charuco_pose_node ${OpenCV_LIBS})
 install(TARGETS charuco_pose_node
   DESTINATION lib/${PROJECT_NAME})
 
-# 板子参数沿用仓库根目录的 config/board.yaml，安装时复制一份进 share/
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../../config/board.yaml
   DESTINATION share/${PROJECT_NAME}/config)
 
