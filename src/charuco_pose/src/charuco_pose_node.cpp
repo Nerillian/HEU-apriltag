@@ -1,4 +1,5 @@
 // ChArUco 板识别与位姿解算节点。
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -15,11 +16,14 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <builtin_interfaces/msg/time.hpp>
 #include <cv_bridge/cv_bridge.h>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <interfaces/msg/board_observation.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <std_msgs/msg/header.hpp>
 
 namespace charuco_pose
 {
@@ -104,6 +108,7 @@ public:
     const auto board_config = declare_parameter<std::string>("board_config", std::string());
     dump_every_n_ = declare_parameter<int>("dump_every_n", 0);
     dump_dir_ = declare_parameter<std::string>("dump_dir", "/tmp/charuco_debug");
+    input_timeout_sec_ = declare_parameter<double>("input_timeout", 1.0);
 
     load_board(board_config);
 
@@ -127,6 +132,13 @@ public:
     // best_effort 的发布端和默认(reliable)的订阅端不兼容，ros2 topic echo 会一条都收不到。
     pose_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(
       "/recognition/board_pose", rclcpp::QoS(10));
+    obs_pub_ = create_publisher<interfaces::msg::BoardObservation>(
+      "/recognition/board_observation", rclcpp::QoS(10));
+
+    // 输入超时监视：图像流断掉时也要持续发状态，否则下游只能看到"位姿停了"。
+    start_time_ = this->now();
+    stale_timer_ = create_wall_timer(
+      std::chrono::milliseconds(200), [this]() {on_stale_timer();});
 
     RCLCPP_INFO(
       get_logger(), "板子: %s, %d x %d 方格, 格长 %.3f m, 码长 %.3f m",
@@ -208,6 +220,9 @@ private:
       return;
     }
 
+    last_image_time_ = this->now();
+    seen_image_ = true;
+
     const cv::Mat & image = cv_ptr->image;
     std::vector<std::vector<cv::Point2f>> marker_corners;
     std::vector<int> marker_ids;
@@ -234,6 +249,27 @@ private:
       cv::putText(
         debug, text, cv::Point(20, 100), cv::FONT_HERSHEY_SIMPLEX,
         1.0, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+    } else if (has_last_pose_) {
+      // 用上一次成功的位姿，把板子的四条边投影出来，标出"最后看到它的位置"
+      const float half = static_cast<float>(squares_x_ * square_length_ * 0.5);
+      const std::vector<cv::Point3f> corners{
+        {-half, -half, 0.0f}, {half, -half, 0.0f},
+        {half, half, 0.0f}, {-half, half, 0.0f}};
+      std::vector<cv::Point2f> projected;
+      cv::projectPoints(
+        corners, last_rvec_, last_tvec_, camera_matrix_, dist_coeffs_, projected);
+      std::vector<cv::Point> polygon;
+      polygon.reserve(projected.size());
+      for (const auto & p : projected) {
+        polygon.emplace_back(cv::Point(cvRound(p.x), cvRound(p.y)));
+      }
+      cv::polylines(debug, polygon, true, cv::Scalar(0, 165, 255), 3, cv::LINE_AA);
+      
+      std::snprintf(
+        text, sizeof(text), "STALE %.1f s", (this->now() - last_pose_time_).seconds());
+      cv::putText(
+        debug, text, cv::Point(20, 100), cv::FONT_HERSHEY_SIMPLEX,
+        1.0, cv::Scalar(0, 165, 255), 2, cv::LINE_AA);
     }
 
     if (dump_every_n_ > 0 &&
@@ -247,6 +283,8 @@ private:
 
     auto out = cv_bridge::CvImage(msg->header, "bgr8", debug).toImageMsg();
     debug_pub_->publish(*out);
+
+    publish_observation(msg->header, marker_ids, pose_ok, false);
   }
 
   // 插值棋盘角点 -> solvePnP -> 发布位姿；返回本帧是否解算成功。
@@ -301,6 +339,11 @@ private:
     pose.pose.orientation = quaternion_from_rvec(rvec);
     pose_pub_->publish(pose);
 
+    // 记下这一次成功的结果，解算失败时用来兜底（时间戳保持原始图像时间，不刷新）。
+    has_last_pose_ = true;
+    last_pose_ = pose.pose;
+    last_pose_stamp_ = msg->header.stamp;
+    last_pose_time_ = rclcpp::Time(msg->header.stamp);
     last_tvec_ = tvec.clone();
     last_rvec_ = rvec.clone();
 
@@ -310,11 +353,49 @@ private:
     return true;
   }
 
+  // 每帧（以及输入超时时）发布一次识别状态。
+  void publish_observation(
+    const std_msgs::msg::Header & header,
+    const std::vector<int> & tag_ids,
+    bool pose_valid,
+    bool input_stale)
+  {
+    interfaces::msg::BoardObservation obs;
+    obs.header = header;
+    obs.tag_ids.assign(tag_ids.begin(), tag_ids.end());
+    obs.pose_valid = pose_valid;
+    obs.has_last_pose = has_last_pose_;
+    obs.input_stale = input_stale;
+    if (has_last_pose_) {
+      obs.last_pose = last_pose_;
+      obs.last_pose_stamp = last_pose_stamp_;
+      obs.pose_age_sec = (this->now() - last_pose_time_).seconds();
+    } else {
+      obs.pose_age_sec = -1.0;
+    }
+    obs_pub_->publish(obs);
+  }
+
+  // 图像流断了也要持续报告状态，否则下游只能看到位姿"停住不动"。
+  void on_stale_timer()
+  {
+    const auto now_t = this->now();
+    const auto reference = seen_image_ ? last_image_time_ : start_time_;
+    if ((now_t - reference).seconds() < input_timeout_sec_) {
+      return;
+    }
+    std_msgs::msg::Header header;
+    header.stamp = now_t;
+    header.frame_id = "camera_frame";
+    publish_observation(header, {}, false, true);
+  }
+
   std::string dictionary_name_;
   int squares_x_{6};
   int squares_y_{6};
   double square_length_{0.15};
   double marker_length_{0.12};
+  double input_timeout_sec_{1.0};
   cv::Ptr<cv::aruco::Dictionary> dictionary_;
   cv::Ptr<cv::aruco::CharucoBoard> board_;
   cv::Ptr<cv::aruco::DetectorParameters> detector_params_;
@@ -322,8 +403,18 @@ private:
   cv::Mat camera_matrix_;
   cv::Mat dist_coeffs_;
   bool has_camera_info_{false};
+
+  bool has_last_pose_{false};
+  geometry_msgs::msg::Pose last_pose_;
+  builtin_interfaces::msg::Time last_pose_stamp_;
+  rclcpp::Time last_pose_time_{0, 0, RCL_ROS_TIME};
   cv::Mat last_rvec_;
   cv::Mat last_tvec_;
+
+  bool seen_image_{false};
+  rclcpp::Time last_image_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time start_time_{0, 0, RCL_ROS_TIME};
+
   std::string dump_dir_{"/tmp/charuco_debug"};
   int dump_every_n_{0};
   std::size_t frame_count_{0};
@@ -331,6 +422,8 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr debug_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub_;
+  rclcpp::Publisher<interfaces::msg::BoardObservation>::SharedPtr obs_pub_;
+  rclcpp::TimerBase::SharedPtr stale_timer_;
 };
 
 }  // namespace charuco_pose
