@@ -2,3 +2,7 @@
 /install/
 /log/
 __pycache__/
+media/*.avi
+media/*.mp4
+media/*.bmp
+.debug/
